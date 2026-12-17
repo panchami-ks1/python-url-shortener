@@ -1,130 +1,197 @@
-# 🚀 URL Shortener Backend Service
+# Python URL Shortener
 
-A highly performant, production-ready backend service for URL shortening built with **FastAPI**, **PostgreSQL**, and **Redis**. This project is designed with a focus on clean architecture, security, and high-speed cache-first redirection.
-
----
-
-## ✨ Features
-
-- **User Authentication:** Secure registration and login using JWT-based authentication.
-- **URL Management:** Create, list, and delete shortened URLs. Supports custom aliases and automatic expiration dates (defaults to 1 hour if not provided).
-- **Cache-First Redirection:** Lightning-fast URL resolution! The API checks the Redis cache first before querying the PostgreSQL database, minimizing latency and database load.
-- **Dynamic Cache Expiration:** Fully utilizes Redis TTL (Time-To-Live). Cache keys automatically expire exactly when the URL's `expires_at` timestamp is reached, ensuring expired links are never served.
-- **Security:** 
-  - Passwords are cryptographically hashed using `bcrypt`.
-  - SSRF / Open Redirect protections during URL creation.
-  - Ownership validation ensures users can only delete their own URLs.
+A backend URL-shortening service built with **FastAPI**, **PostgreSQL**, and **Redis**, complete with JWT authentication, cache-first redirection, Alembic migrations, automated testing, AWS CloudFormation Infrastructure as Code (ECS Fargate, RDS, ElastiCache, ALB), and a 4-stage GitHub Actions CI/CD pipeline.
 
 ---
 
-## 🛠️ Tech Stack
+## Key Features
 
-- **Framework:** [FastAPI](https://fastapi.tiangolo.com/) (Python)
-- **Database:** PostgreSQL
-- **ORM:** SQLAlchemy (Synchronous approach for simplicity and deterministic transaction handling)
-- **Database Migrations:** Alembic
-- **Caching:** Redis
-- **Containerization:** Docker & Docker Compose
+- **Authentication & Ownership:** User registration and OAuth2 password login with `bcrypt` password hashing and HS256 JWT bearer tokens. Users can list and delete only their own shortened URLs.
+- **URL Management:** Generate random short codes or custom aliases (1–6 characters) with configurable expiration timestamps (defaults to 1 hour).
+- **Cache-First Redirection:** `GET /{short_code}` checks Redis (`url:{short_code}`) first for low-latency `307 Temporary Redirect` responses; on cache miss, falls back to PostgreSQL, verifies active/expiration state (`404` / `410 Gone`), and populates Redis with a dynamic TTL capped at 24 hours (`min(86400, remaining_seconds)`).
+- **Layered Architecture & DI:** Clean separation across `api/`, `services/`, `db/`, `cache/`, and `core/`, leveraging FastAPI dependency injection (`get_db`, `get_redis`, `get_current_user`) for testability.
+- **Database Migrations:** Schema evolution managed with Alembic (`alembic/versions/`).
+- **Observability:** Custom request-logging middleware capturing method, path, status code, and latency, plus a centralized unhandled-exception handler.
+- **Cloud-Native Deployment & CI/CD:** Modular AWS CloudFormation templates (`aws-deploy/`) and an automated GitHub Actions pipeline (`.github/workflows/deploy.yml`) with manual approval gates.
 
 ---
 
-## 🏛 Architecture & Request Flow
+## Architecture
 
-```text
-Client ──> FastAPI Server
-            ├── 🔒 Auth Router (JWT Generation)
-            ├── 🔗 URL Management Service
-            └── 🚀 Redirect Router
-                  ├── 1. Check Redis Cache for short_code
-                  └── 2. Fallback to PostgreSQL (if not cached)
+```mermaid
+flowchart LR
+    Client["Client"] --> ALB["Application Load Balancer"]
+    ALB --> API["FastAPI Service (ECS Fargate / Docker)"]
+    API -->|"1. Cache Lookup (url:{code})"| Redis[("Redis / ElastiCache")]
+    API -->|"2. Fallback & CRUD"| Postgres[("PostgreSQL / RDS")]
+    API --> Logs["Stdout / CloudWatch Logs"]
 ```
 
-## 🐳 Running Locally (Fully Dockerized)
+### AWS Deployment Topology
+Infrastructure is split into three CloudFormation stacks under [`aws-deploy/`](./aws-deploy/README.md):
+1. **`vpc.yml`** — VPC (`10.0.0.0/16`), 2 public subnets, 2 isolated private subnets, Internet Gateway, and ECR repository (with `ScanOnPush` and image lifecycle policy).
+2. **`database.yml`** — Amazon RDS (PostgreSQL 15) and Amazon ElastiCache (Redis 7.0) deployed in private subnets.
+3. **`ecs-service.yml`** — Application Load Balancer, ECS Fargate service (256 CPU / 512 MiB RAM), Container Insights, CloudWatch Logs (7-day retention), and least-privilege security-group chaining.
 
-The entire application (FastAPI, PostgreSQL, Redis) is completely dockerized. To spin everything up at once:
-
-1. Build and start the containers in detached mode:
-   ```bash
-   docker-compose up --build -d
-   ```
-2. Navigate to [http://localhost:8000/docs](http://localhost:8000/docs) to access the interactive Swagger API documentation.
-
-*(Note: Alembic database migrations are automatically applied when the FastAPI container starts up!)*
-
-### 🐞 Running Python Locally (For Debugging)
-
-If you need to use a debugger (like VSCode or PyCharm) or just want hot-reloading for local development, you can run the FastAPI server outside of Docker while keeping the database and Redis running in containers.
-
-1. **Stop the Docker API container** (to free up port 8000), but keep DB and Redis running:
-   ```bash
-   docker-compose stop api
-   ```
-2. **Setup your local virtual environment:**
-   If this is your first time running locally, you'll need to create a virtual environment and install the dependencies.
-   ```bash
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   ```
-   *(If you've already done this before, just run `source venv/bin/activate`)*
-3. **Run the FastAPI development server with hot-reload:**
-   ```bash
-   uvicorn app.main:app --reload --host 0.0.0.0 --port 8000 --no-access-log
-   ```
-*(When you are done debugging, you can restart the docker container with `docker-compose start api` or just `docker-compose up -d`)*
-
+See [`aws-deploy/README.md`](./aws-deploy/README.md) for the full AWS deployment, GitHub Secrets, and teardown guide.
 
 ---
 
-### 🗄️ Making Database Changes (Alembic)
+## Tech Stack
 
-If you modify the SQLAlchemy models (e.g., adding a new column to app/db/models.py), you need to generate a new Alembic migration script and apply it to the database. Make sure your local virtual environment is active and the database container is running.
-
-1. *Generate the migration script:*
-   ```bash
-   alembic revision --autogenerate -m "describe_your_change_here"
-   ```
-   
-2. *Apply the migration to the database:*
-   ```bash
-   alembic upgrade head
-   ```
-   
-(Note: If you are running the API via Docker, the docker-compose up command automatically runs alembic upgrade head on startup, so you only need to run this manually if you are debugging outside of Docker.)
+| Layer | Technology |
+| :--- | :--- |
+| **API Framework** | FastAPI `0.104.1`, Uvicorn, Pydantic v2 (`pydantic-settings`) |
+| **Database & ORM** | PostgreSQL `15`, SQLAlchemy `2.0`, Alembic `1.12`, `psycopg2-binary` |
+| **Caching** | Redis `7` (`redis-py`), `fakeredis` (testing) |
+| **Security** | `bcrypt`, `python-jose[cryptography]` (HS256 JWT), OAuth2 Password Flow |
+| **Testing** | `pytest`, `httpx` (`TestClient`), SQLAlchemy nested-savepoint rollbacks |
+| **Infrastructure & CI/CD** | Docker, Docker Compose, AWS CloudFormation (VPC, ECR, RDS, ElastiCache, ECS Fargate, ALB), GitHub Actions |
 
 ---
 
-## 📊 Observability & Logging
+## Project Structure
 
-- **Request Logging:** A custom FastAPI middleware intercepts every request and logs the HTTP method, path, exact response status code, and processing time in milliseconds.
-- **Business Logic Auditing:** Critical events (like user registration, failed logins, cache hits vs. misses) are explicitly logged as `INFO` or `WARNING` to provide clear context without noise.
-- **Global Error Handling:** Unhandled exceptions (500s) are caught by a global exception handler that logs the full Python traceback and gracefully returns a JSON error, preventing silent crashes.
+```text
+python-url-shortener/
+├── app/
+│   ├── api/                 # FastAPI route handlers (auth, urls, redirect) & DI deps
+│   ├── cache/               # Redis client singleton & dependency provider
+│   ├── core/                # Pydantic Settings config, JWT/bcrypt security, logger
+│   ├── db/                  # SQLAlchemy Base, ORM models (User, URL), session setup
+│   ├── services/            # Business logic & request/response schemas
+│   └── main.py              # App entrypoint, CORS, timing middleware, router mounting
+├── alembic/                 # Database migration environment & revision scripts
+├── aws-deploy/              # CloudFormation stacks (vpc, database, ecs-service) & guide
+├── tests/
+│   ├── unit/                # Security unit tests (password hashing, JWT)
+│   └── integration/         # Auth, URL CRUD, and redirect API tests
+├── .github/workflows/       # 4-stage CI/CD pipeline (test -> infra -> build -> deploy)
+├── Dockerfile
+├── docker-compose.yml
+└── requirements.txt
+```
 
 ---
 
-## 🧪 Testing Suite
+## API Reference
 
-The project includes a robust, production-grade test suite using `pytest` and FastAPI's `TestClient`.
+Interactive Swagger UI is available at `http://localhost:8000/docs` (ReDoc at `/redoc`).
 
-- **Unit Tests:** Verify core business logic like cryptographic password hashing and JWT payload structures.
-- **Integration Tests:** Spin up a simulated HTTP client to test endpoints end-to-end, covering the full user journey (Registration -> Login -> URL Creation -> Redirection).
-- **Database Safety:** Tests execute inside a nested PostgreSQL transaction that is automatically rolled back (`transaction.rollback()`) after every test. This guarantees that your local development database is never polluted with test data!
-- **Redis Mocking:** Redis connections are fully mocked using `fakeredis` during tests to isolate cache logic.
+| Method | Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| `POST` | `/auth/register` | Public | Register a new user (`email`, `password`) |
+| `POST` | `/auth/login` | Public | Exchange form credentials (`username`, `password`) for a Bearer JWT |
+| `POST` | `/api/v1/urls` | Bearer JWT | Create a short URL (`original_url`, optional `custom_alias` [1–6 chars], optional `expires_at`) |
+| `GET` | `/api/v1/urls` | Bearer JWT | List all URLs owned by the authenticated user (ordered by `expires_at DESC`) |
+| `DELETE` | `/api/v1/urls/{url_id}` | Bearer JWT | Delete a URL owned by the authenticated user (`403` if not owner, `404` if missing) |
+| `GET` | `/{short_code}` | Public | Redirect (`307`) to the original URL (`404` if not found/inactive, `410` if expired) |
 
-To run the test suite locally:
+### Quick Example
+
 ```bash
-# Ensure your virtual environment is active
+# 1. Register
+curl -X POST http://localhost:8000/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email": "dev@example.com", "password": "strongpassword"}'
+
+# 2. Login (OAuth2 form-encoded)
+TOKEN=$(curl -s -X POST http://localhost:8000/auth/login \
+  -d "username=dev@example.com&password=strongpassword" | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
+
+# 3. Shorten a URL
+curl -X POST http://localhost:8000/api/v1/urls \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"original_url": "https://example.com/some/long/path", "custom_alias": "demo1"}'
+
+# 4. Follow redirect
+curl -i http://localhost:8000/demo1
+```
+
+---
+
+## Environment Variables
+
+Configured via `app/core/config.py` (`pydantic_settings.BaseSettings`). All variables have local development defaults and should be overridden via environment variables in production.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `PROJECT_NAME` | `URL Shortener` | FastAPI application title |
+| `BASE_URL` | `http://localhost:8000` | Base URL used when constructing returned `short_url` values |
+| `SECRET_KEY` | *(dev fallback)* | Secret key for signing HS256 JWT tokens (**override in production**) |
+| `ALGORITHM` | `HS256` | JWT signing algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | JWT access token lifetime in minutes |
+| `POSTGRES_SERVER` | `localhost` | PostgreSQL hostname (`db` in Docker Compose) |
+| `POSTGRES_PORT` | `5432` | PostgreSQL port |
+| `POSTGRES_USER` | `user` | PostgreSQL username |
+| `POSTGRES_PASSWORD` | `password` | PostgreSQL password |
+| `POSTGRES_DB` | `url_shortener` | PostgreSQL database name |
+| `REDIS_HOST` | `localhost` | Redis hostname (`redis` in Docker Compose) |
+| `REDIS_PORT` | `6379` | Redis port |
+| `REDIS_DB` | `0` | Redis database index |
+
+---
+
+## Getting Started
+
+### Option 1: Docker Compose (Recommended)
+
+Starts PostgreSQL 15, Redis 7, automatically runs `alembic upgrade head`, and launches the FastAPI server on port `8000`:
+
+```bash
+git clone https://github.com/panchami-ks1/python-url-shortener.git
+cd python-url-shortener
+docker-compose up --build -d
+```
+
+- API & Swagger docs: `http://localhost:8000/docs`
+- Stop containers: `docker-compose down`
+
+### Option 2: Local Python Development
+
+Start only the database and cache containers, then run FastAPI locally with auto-reload:
+
+```bash
+docker-compose up -d db redis
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+alembic upgrade head
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000 --no-access-log
+```
+
+### Database Migrations
+
+```bash
+# Generate a new migration after editing app/db/models.py
+alembic revision --autogenerate -m "describe change"
+
+# Apply migrations
+alembic upgrade head
+```
+
+---
+
+## Testing
+
+The test suite includes unit tests (`tests/unit/`) and integration tests (`tests/integration/`). Integration tests use **SQLAlchemy nested savepoint rollbacks** against PostgreSQL so tests never pollute database state, and **`fakeredis`** to isolate cache behavior.
+
+> **Prerequisite:** PostgreSQL must be running locally (e.g., `docker-compose up -d db`) with the configured `POSTGRES_*` credentials.
+
+```bash
 PYTHONPATH=. pytest -v tests/
 ```
 
+GitHub Actions (`.github/workflows/deploy.yml`) automatically runs `pytest` against a PostgreSQL 15 service container on every pull request and push to `main`.
+
 ---
 
-## 🚀 Future Improvements (Roadmap)
+## Roadmap & Hardening Opportunities
 
-While the current architecture is robust and production-ready for moderate traffic, here are some planned improvements to scale the service further:
-
-1. **Click Analytics:** Implement background tasks (e.g., using Celery or FastAPI BackgroundTasks) to asynchronously track geographic location, referrers, and device types for every URL click without slowing down the redirection speed.
-2. **Asynchronous Database Driver:** Migrate from the synchronous `psycopg2` driver to `asyncpg` to unlock FastAPI's full asynchronous concurrency limits, allowing the server to handle thousands of simultaneous connections more efficiently.
-3. **High Availability Deployment:** Migrate from a monolithic EC2 deployment to a distributed architecture using **AWS ECS (Fargate)**, managed **Amazon RDS (PostgreSQL)**, and **Amazon ElastiCache (Redis)** behind an Application Load Balancer (ALB) to handle massive horizontal scaling.
-4. **Automated Cleanup:** Introduce a scheduled CRON job to routinely purge expired URLs from the PostgreSQL database to conserve storage space.
-5. **Admin Dashboard:** Build a frontend (e.g., using React or Vue) to provide a UI for users to view analytics and for admins to manage user accounts.
+- **Cache Invalidation on Delete:** Evict `url:{short_code}` from Redis immediately when a URL is deleted via `DELETE /api/v1/urls/{url_id}`.
+- **Dedicated Health Endpoint:** Add `/health` checking PostgreSQL and Redis connectivity (currently ALB health checks target `/docs`).
+- **Production Security Hardening:** Move ECS runtime secrets to AWS Secrets Manager / SSM Parameter Store, add HTTPS/ACM termination on the ALB, restrict CORS origins, and expand SSRF validation to block private IP/CIDR ranges.
+- **Rate Limiting & Analytics:** Add Redis sliding-window rate limiting and asynchronous click-count analytics.
+- **Auth Endpoint Cleanup:** Complete `/auth/user/me` profile endpoint and add dedicated Alembic migration job separation for multi-replica ECS deployments.
